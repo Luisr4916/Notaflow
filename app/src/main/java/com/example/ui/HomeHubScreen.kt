@@ -29,6 +29,7 @@ import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.DarkMode
+import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.LibraryMusic
 import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.MusicNote
@@ -39,6 +40,7 @@ import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.VolumeUp
+import androidx.compose.material.icons.outlined.GraphicEq
 import androidx.compose.material.icons.outlined.LibraryMusic
 import androidx.compose.material.icons.outlined.School
 import androidx.compose.material.icons.outlined.StarOutline
@@ -88,21 +90,26 @@ import com.example.ui.theme.DuoSkyDark
 import com.example.ui.theme.DuoViolet
 import com.example.ui.theme.DuoVioletDark
 import com.example.viewmodel.PianoPracticeUiState
+import com.example.viewmodel.TranscriptionUiState
+import com.example.viewmodel.TranscriptionViewModel
 
 /**
  * Pantalla principal en orientación VERTICAL (Portrait) estilo Duolingo.
  * - Pestaña 1 ("Ruta Pro"): Plan de aprendizaje de teclado "De Dummy a Pro" en 5 Niveles.
  * - Pestaña 2 ("Práctica"): Catálogo de 100+ canciones con botón de escucha (preview) e importador MusicXML/MEI/MIDI.
- * - Incluye botón rápido para alternar Modo Claro / Modo Oscuro.
+ * - Pestaña 3 ("Transcribir"): Estudio nativo de transcripción en vivo por micrófono y modo archivo.
  */
 @Composable
 fun HomeHubScreen(
     uiState: PianoPracticeUiState,
+    transcriptionUiState: TranscriptionUiState,
+    transcriptionViewModel: TranscriptionViewModel,
     displayName: String,
     isGuestMode: Boolean,
     isDarkTheme: Boolean,
     onToggleTheme: () -> Unit,
     onStartLesson: (PianoLesson) -> Unit,
+    onPracticeTranscribedLesson: (PianoLesson) -> Unit,
     onTogglePreview: (PianoLesson) -> Unit,
     onOpenImportScore: () -> Unit,
     onDeleteImportedSong: (String) -> Unit,
@@ -243,7 +250,10 @@ fun HomeHubScreen(
             ) {
                 NavigationBarItem(
                     selected = selectedTab == 0,
-                    onClick = { selectedTab = 0 },
+                    onClick = {
+                        if (selectedTab == 2) transcriptionViewModel.stopAllAudio()
+                        selectedTab = 0
+                    },
                     icon = {
                         Icon(
                             imageVector = if (selectedTab == 0) Icons.Filled.School else Icons.Outlined.School,
@@ -262,7 +272,10 @@ fun HomeHubScreen(
                 )
                 NavigationBarItem(
                     selected = selectedTab == 1,
-                    onClick = { selectedTab = 1 },
+                    onClick = {
+                        if (selectedTab == 2) transcriptionViewModel.stopAllAudio()
+                        selectedTab = 1
+                    },
                     icon = {
                         Icon(
                             imageVector = if (selectedTab == 1) Icons.Filled.LibraryMusic else Icons.Outlined.LibraryMusic,
@@ -279,6 +292,25 @@ fun HomeHubScreen(
                     ),
                     modifier = Modifier.testTag("nav_tab_practice")
                 )
+                NavigationBarItem(
+                    selected = selectedTab == 2,
+                    onClick = { selectedTab = 2 },
+                    icon = {
+                        Icon(
+                            imageVector = if (selectedTab == 2) Icons.Filled.GraphicEq else Icons.Outlined.GraphicEq,
+                            contentDescription = stringResource(R.string.nav_tab_transcribe)
+                        )
+                    },
+                    label = { Text(stringResource(R.string.nav_tab_transcribe)) },
+                    colors = NavigationBarItemDefaults.colors(
+                        selectedIconColor = colors.onTertiaryContainer,
+                        selectedTextColor = colors.onTertiaryContainer,
+                        indicatorColor = colors.tertiaryContainer,
+                        unselectedIconColor = colors.onSurfaceVariant,
+                        unselectedTextColor = colors.onSurfaceVariant
+                    ),
+                    modifier = Modifier.testTag("nav_tab_transcribe")
+                )
             }
         }
     ) { innerPadding ->
@@ -288,15 +320,14 @@ fun HomeHubScreen(
                 .padding(innerPadding)
                 .testTag("home_hub_screen")
         ) {
-            if (selectedTab == 0) {
-                DuolingoCurriculumPathTab(
+            when (selectedTab) {
+                0 -> DuolingoCurriculumPathTab(
                     uiState = uiState,
                     isDarkTheme = isDarkTheme,
                     onStartLesson = onStartLesson,
                     onTogglePreview = onTogglePreview
                 )
-            } else {
-                PracticeCatalogContent(
+                1 -> PracticeCatalogContent(
                     songs = uiState.catalogSongs,
                     currentLessonId = uiState.currentLesson.id,
                     progressByLessonId = uiState.progressByLessonId,
@@ -307,6 +338,11 @@ fun HomeHubScreen(
                     onOpenImportScore = onOpenImportScore,
                     onDeleteImportedSong = onDeleteImportedSong,
                     showStandaloneTopBar = false
+                )
+                else -> TranscriptionStudioScreen(
+                    uiState = transcriptionUiState,
+                    viewModel = transcriptionViewModel,
+                    onPracticeLesson = onPracticeTranscribedLesson
                 )
             }
         }

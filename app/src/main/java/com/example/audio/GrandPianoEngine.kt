@@ -35,17 +35,20 @@ object GrandPianoEngine {
 
     const val DEFAULT_SAMPLE_RATE = 44100
 
+    const val MIN_GRAND_MIDI = 21  // A0
+    const val MAX_GRAND_MIDI = 108 // C8
+
     private val sampleBank = ConcurrentHashMap<Long, FloatArray>()
 
     /**
-     * Obtiene del caché o sintetiza la muestra de Concert Grand Piano para una nota MIDI (C2..C6).
+     * Obtiene del caché o sintetiza la muestra de Concert Grand Piano para una nota MIDI (A0..C8).
      * Devuelve muestras normalizadas en el rango [-1f, 1f].
      */
     fun getOrSynthesizeNote(
         midiNumber: Int,
         sampleRate: Int = DEFAULT_SAMPLE_RATE
     ): FloatArray {
-        val clampedMidi = midiNumber.coerceIn(MusicalNote.MIN_MIDI, MusicalNote.MAX_MIDI)
+        val clampedMidi = midiNumber.coerceIn(MIN_GRAND_MIDI, MAX_GRAND_MIDI)
         val cacheKey = (sampleRate.toLong() shl 16) or clampedMidi.toLong()
         return sampleBank.getOrPut(cacheKey) {
             synthesizeGrandPianoNote(clampedMidi, sampleRate)
@@ -60,8 +63,8 @@ object GrandPianoEngine {
         endMidi: Int = 72,
         sampleRate: Int = DEFAULT_SAMPLE_RATE
     ) {
-        val safeStart = startMidi.coerceIn(MusicalNote.MIN_MIDI, MusicalNote.MAX_MIDI)
-        val safeEnd = endMidi.coerceIn(safeStart, MusicalNote.MAX_MIDI)
+        val safeStart = startMidi.coerceIn(MIN_GRAND_MIDI, MAX_GRAND_MIDI)
+        val safeEnd = endMidi.coerceIn(safeStart, MAX_GRAND_MIDI)
         for (midi in safeStart..safeEnd) {
             getOrSynthesizeNote(midi, sampleRate)
         }

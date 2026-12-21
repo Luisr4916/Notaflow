@@ -105,6 +105,7 @@ import com.example.ui.theme.DuoSky
 import com.example.ui.theme.NotaFlowTheme
 import com.example.viewmodel.PianoPracticeUiState
 import com.example.viewmodel.PianoPracticeViewModel
+import com.example.viewmodel.TranscriptionViewModel
 import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.auth
@@ -291,7 +292,17 @@ private fun PracticeStudioHost(
 
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
 
-    // false = Inicio vertical (Ruta Pro + Catálogo); true = Estudio de piano en horizontal
+    val transcriptionViewModel: TranscriptionViewModel = viewModel(
+        key = "${sessionKey}_transcriber",
+        factory = viewModelFactory {
+            initializer {
+                TranscriptionViewModel(context.applicationContext)
+            }
+        }
+    )
+    val transcriptionUiState by transcriptionViewModel.uiState.collectAsStateWithLifecycle()
+
+    // false = Inicio vertical (Ruta Pro + Catálogo + Transcribir); true = Estudio de piano en horizontal
     var isInPianoPractice by rememberSaveable { mutableStateOf(false) }
     var showLessonPicker by remember { mutableStateOf(false) }
     var showPracticeCatalogOverlay by remember { mutableStateOf(false) }
@@ -302,6 +313,9 @@ private fun PracticeStudioHost(
     // Cambiar a horizontal automáticamente solo cuando se usa el piano/teclado
     val shouldUseLandscape = isInPianoPractice && !showPracticeCatalogOverlay
     LaunchedEffect(shouldUseLandscape) {
+        if (shouldUseLandscape) {
+            transcriptionViewModel.stopAllAudio()
+        }
         onPianoLandscapeModeChanged(shouldUseLandscape)
     }
 
@@ -319,6 +333,7 @@ private fun PracticeStudioHost(
             Manifest.permission.RECORD_AUDIO
         ) == PackageManager.PERMISSION_GRANTED
         if (needsLiveAudio) {
+            transcriptionViewModel.stopAllAudio()
             if (alreadyGranted) {
                 viewModel.onMicPermissionChanged(true)
             } else if (!micPermissionRequested) {
@@ -334,7 +349,10 @@ private fun PracticeStudioHost(
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_RESUME -> if (needsLiveAudio) viewModel.onAppResumed()
-                Lifecycle.Event.ON_PAUSE -> viewModel.onAppPaused()
+                Lifecycle.Event.ON_PAUSE -> {
+                    viewModel.onAppPaused()
+                    transcriptionViewModel.stopAllAudio()
+                }
                 else -> Unit
             }
         }
@@ -361,11 +379,21 @@ private fun PracticeStudioHost(
     if (!isInPianoPractice) {
         HomeHubScreen(
             uiState = uiState,
+            transcriptionUiState = transcriptionUiState,
+            transcriptionViewModel = transcriptionViewModel,
             displayName = displayName,
             isGuestMode = isGuestMode,
             isDarkTheme = isDarkTheme,
             onToggleTheme = onToggleTheme,
             onStartLesson = { lesson ->
+                transcriptionViewModel.stopAllAudio()
+                viewModel.selectLesson(lesson)
+                showPracticeCatalogOverlay = false
+                isInPianoPractice = true
+            },
+            onPracticeTranscribedLesson = { lesson ->
+                transcriptionViewModel.stopAllAudio()
+                viewModel.addImportedSong(lesson)
                 viewModel.selectLesson(lesson)
                 showPracticeCatalogOverlay = false
                 isInPianoPractice = true
@@ -376,7 +404,10 @@ private fun PracticeStudioHost(
                 showImportScoreDialog = true
             },
             onDeleteImportedSong = { id -> viewModel.deleteImportedSong(id) },
-            onOpenCalibration = { showCalibrationDialog = true },
+            onOpenCalibration = {
+                transcriptionViewModel.stopAllAudio()
+                showCalibrationDialog = true
+            },
             onOpenAccount = { showAccountDialog = true }
         )
     } else if (showPracticeCatalogOverlay) {
@@ -576,6 +607,7 @@ private fun PracticeStudioHost(
             onSignOut = {
                 showAccountDialog = false
                 isInPianoPractice = false
+                transcriptionViewModel.stopAllAudio()
                 if (isGuestMode) {
                     viewModel.stopAudioForSignOut()
                     onExitGuestMode()

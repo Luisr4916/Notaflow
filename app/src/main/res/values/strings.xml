@@ -103,4 +103,5 @@
     <string name="import_field_artist">Artista o compositor</string>
     <string name="import_save_cta">Guardar en mi catálogo de Práctica</string>
     <string name="delete_imported_cd">Eliminar partitura importada</string>
+    <string name="nav_tab_transcribe">Transcribir</string>
 </resources>
