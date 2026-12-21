@@ -75,6 +75,7 @@ import com.example.model.Piano88Theory
 import com.example.model.PianoLesson
 import com.example.model.SuggestedHand
 import com.example.model.TranscribedNote
+import com.example.model.TranscriptionEngineType
 import com.example.model.TranscriptionMode
 import com.example.model.TranscriptionVisualTab
 import com.example.ui.theme.DuoCoral
@@ -83,6 +84,7 @@ import com.example.ui.theme.DuoGold
 import com.example.ui.theme.DuoSky
 import com.example.ui.theme.DuoViolet
 import com.example.viewmodel.ExportFormat
+import com.example.viewmodel.ModelLoadStatus
 import com.example.viewmodel.TranscriptionUiState
 import com.example.viewmodel.TranscriptionViewModel
 import java.util.Locale
@@ -188,6 +190,108 @@ fun TranscriptionStudioScreen(
                         style = MaterialTheme.typography.bodySmall,
                         color = colors.onSurfaceVariant
                     )
+                }
+            }
+        }
+
+        // 1b. Insignia honesta del motor activo (nunca disfraza DSP como Basic Pitch)
+        item {
+            val isBp = uiState.activeEngineType == TranscriptionEngineType.BASIC_PITCH
+            val badgeAccent = when {
+                isBp && uiState.basicPitchStatus == ModelLoadStatus.READY -> DuoEmerald
+                isBp && uiState.basicPitchStatus == ModelLoadStatus.FAILED -> DuoCoral
+                isBp -> DuoSky
+                else -> DuoGold
+            }
+            val badgeStatusText = when {
+                isBp && uiState.basicPitchStatus == ModelLoadStatus.LOADING -> "Cargando Basic Pitch (ONNX)..."
+                isBp && uiState.basicPitchStatus == ModelLoadStatus.READY -> "Motor activo: Basic Pitch (recomendado · ONNX)"
+                isBp -> "Basic Pitch no disponible (sin cambio automático)"
+                else -> "Motor activo: modo DSP experimental (menor precisión)"
+            }
+            Surface(
+                color = colors.surface,
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, badgeAccent),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("active_engine_badge")
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = badgeStatusText,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = badgeAccent,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.weight(1f)
+                    )
+                    OutlinedButton(
+                        onClick = { settingsExpanded = true },
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                        modifier = Modifier.height(48.dp)
+                    ) {
+                        Text("Cambiar", style = MaterialTheme.typography.labelSmall)
+                    }
+                }
+            }
+        }
+
+        // 1c. Si Basic Pitch falló al cargar y sigue seleccionado: error claro + opción manual a DSP (cero cambio silencioso)
+        if (uiState.activeEngineType == TranscriptionEngineType.BASIC_PITCH &&
+            uiState.basicPitchStatus == ModelLoadStatus.FAILED
+        ) {
+            item {
+                Surface(
+                    color = colors.errorContainer,
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.5.dp, DuoCoral),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("basic_pitch_load_error_card")
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = uiState.basicPitchError
+                                ?: "No se pudo cargar el modelo oficial Basic Pitch (ONNX).",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.onErrorContainer
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = { viewModel.preloadBasicPitchModel() },
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                            ) {
+                                Text("Reintentar Basic Pitch", style = MaterialTheme.typography.labelSmall)
+                            }
+                            Button(
+                                onClick = { viewModel.selectEngine(TranscriptionEngineType.DSP_EXPERIMENTAL) },
+                                colors = ButtonDefaults.buttonColors(containerColor = DuoGold, contentColor = Color(0xFF1E293B)),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .testTag("manual_fallback_dsp_button")
+                            ) {
+                                Text("Usar DSP experimental", style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -599,6 +703,7 @@ private fun LiveCaptureCard(
             // Botón principal grande para usar con una sola mano
             Button(
                 onClick = onToggleListen,
+                enabled = !uiState.isFinalizingLive,
                 colors = ButtonDefaults.buttonColors(
                     containerColor = if (uiState.isListening) DuoCoral else DuoEmerald,
                     contentColor = Color.White
@@ -616,7 +721,11 @@ private fun LiveCaptureCard(
                 )
                 Spacer(modifier = Modifier.width(8.dp))
                 Text(
-                    text = if (uiState.isListening) "Detener y editar" else "Escuchar",
+                    text = when {
+                        uiState.isFinalizingLive -> "Cerrando último segundo..."
+                        uiState.isListening -> "Detener y editar"
+                        else -> "Escuchar"
+                    },
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold
                 )
@@ -668,18 +777,28 @@ private fun LiveCaptureCard(
                 )
             }
 
-            // Transparencia de latencia + notas activas en tiempo real
+            // Transparencia de latencia real medida + ventanas descartadas + notas activas
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                val latencyLabel = if (uiState.isListening && uiState.lastInferenceMs > 0L) {
+                    val dropsSuffix = if (uiState.droppedWindowsCount > 0) {
+                        " · ${uiState.droppedWindowsCount} saltadas"
+                    } else {
+                        ""
+                    }
+                    "Retraso real est.: ${String.format(Locale.US, "%.1f", uiState.estimatedLatencySec)} s (${uiState.lastInferenceMs} ms)$dropsSuffix"
+                } else {
+                    "Retraso aproximado: 1.5 s"
+                }
                 Surface(
                     color = colors.surfaceVariant,
                     shape = RoundedCornerShape(10.dp)
                 ) {
                     Text(
-                        text = "Retraso aproximado: 1.5 s",
+                        text = latencyLabel,
                         style = MaterialTheme.typography.labelSmall,
                         color = colors.onSurfaceVariant,
                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
@@ -853,12 +972,25 @@ private fun FileTranscriptionCard(
                                 color = colors.onSurfaceVariant
                             )
                             Text(
-                                text = "• Opción B: Conecta tu propio servidor Demucs configurando su URL en Ajustes.",
+                                text = "• Opción B: Conecta tu propio servidor Demucs en Ajustes. Solo se enviará el fragmento elegido (máx. 25 MB, se recomienda https://).",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = colors.onSurfaceVariant
                             )
+                            Text(
+                                text = "Contrato del servidor: POST multipart/form-data con campo \"file\" (WAV) → respuesta HTTP 200 con audio binario (WAV/MP3/OGG/FLAC).",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = DuoSky
+                            )
 
-                            val urlConfigured = uiState.settings.demucsServerUrl.isNotBlank()
+                            val trimmedUrl = uiState.settings.demucsServerUrl.trim()
+                            val urlConfigured = trimmedUrl.isNotBlank()
+                            if (trimmedUrl.startsWith("http://")) {
+                                Text(
+                                    text = "Aviso: estás usando http:// sin cifrar. Se recomienda https:// para mayor seguridad y compatibilidad en Android.",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = DuoGold
+                                )
+                            }
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -866,7 +998,7 @@ private fun FileTranscriptionCard(
                             ) {
                                 Text(
                                     text = if (urlConfigured) {
-                                        "Servidor: ${uiState.settings.demucsServerUrl}"
+                                        "Servidor: $trimmedUrl"
                                     } else {
                                         "Sin URL de servidor Demucs configurada"
                                     },
@@ -976,7 +1108,7 @@ private fun TranscriptionSettingsCard(
                             color = colors.onSurface
                         )
                         Text(
-                            text = "Sensibilidad ${(settings.sensitivity * 100).roundToInt()}% · Mín ${settings.minDurationMs} ms · ${settings.bpm} BPM",
+                            text = "${settings.engineType.badgeLabel} · ${(settings.sensitivity * 100).roundToInt()}% · Mín ${settings.minDurationMs} ms · ${settings.bpm} BPM",
                             style = MaterialTheme.typography.labelSmall,
                             color = colors.onSurfaceVariant
                         )
@@ -997,6 +1129,39 @@ private fun TranscriptionSettingsCard(
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     HorizontalDivider(color = colors.outline)
+
+                    // Selector explícito de motor: Basic Pitch (recomendado) vs DSP experimental
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = "Motor de transcripción",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = colors.onSurface
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            VisualTabChip(
+                                label = "Basic Pitch (recomendado)",
+                                selected = settings.engineType == TranscriptionEngineType.BASIC_PITCH,
+                                onClick = { viewModel.selectEngine(TranscriptionEngineType.BASIC_PITCH) },
+                                testTag = "engine_option_basic_pitch"
+                            )
+                            VisualTabChip(
+                                label = "DSP experimental",
+                                selected = settings.engineType == TranscriptionEngineType.DSP_EXPERIMENTAL,
+                                onClick = { viewModel.selectEngine(TranscriptionEngineType.DSP_EXPERIMENTAL) },
+                                testTag = "engine_option_dsp_experimental"
+                            )
+                        }
+                        if (settings.engineType == TranscriptionEngineType.DSP_EXPERIMENTAL) {
+                            Text(
+                                text = "Modo DSP experimental (FFT armónico): menor precisión que Basic Pitch; pensado solo como respaldo manual.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = DuoGold
+                            )
+                        }
+                    }
 
                     OutlinedTextField(
                         value = uiState.session.title,

@@ -1,19 +1,21 @@
 package com.example.audio
 
 import android.content.Context
+import android.media.AudioFormat
 import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.net.Uri
+import android.os.Build
 import android.provider.OpenableColumns
 import com.example.model.AudioFileMetadata
 import java.io.BufferedInputStream
 import java.io.DataOutputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
-import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.ceil
 import kotlin.math.max
@@ -21,12 +23,13 @@ import kotlin.math.min
 
 /**
  * Decodificador nativo de archivos de audio (MP3, WAV, OGG, FLAC, M4A) mediante
- * [MediaExtractor] + [MediaCodec], con remuestreo a mono 22,050 Hz y cliente HTTP opcional
- * para un servidor Demucs propio (nunca simula la eliminación de voces).
+ * [MediaExtractor] + [MediaCodec], respetando `KEY_PCM_ENCODING` (PCM 16-bit, 32-bit float y 8-bit),
+ * con remuestreo a mono 22,050 Hz y cliente HTTP opcional para un servidor Demucs propio.
  */
 object AudioFileTranscriber {
 
-    private const val MAX_SEGMENT_SECONDS = 240f // Límite seguro en RAM móvil (~4 minutos por fragmento)
+    private const val MAX_SEGMENT_SECONDS = 240f          // Límite seguro en RAM móvil (~4 minutos por fragmento)
+    const val MAX_DEMUCS_UPLOAD_BYTES = 25L * 1024L * 1024L // 25 MB máximo para envío al servidor Demucs
 
     fun inspectMetadata(context: Context, uri: Uri): AudioFileMetadata {
         val displayName = resolveDisplayName(context, uri)
@@ -77,6 +80,8 @@ object AudioFileTranscriber {
 
     /**
      * Decodifica el fragmento [startSec]..[endSec] de un archivo de audio local a PCM mono 22,050 Hz.
+     * Respeta [MediaFormat.KEY_PCM_ENCODING]: soporta PCM 16-bit, PCM float (32-bit) y PCM 8-bit;
+     * si el códec devuelve un formato PCM no soportado, lanza un error claro en español.
      */
     fun decodeSegmentTo22kMono(
         context: Context,
@@ -108,6 +113,8 @@ object AudioFileTranscriber {
             } else {
                 2
             }
+            var pcmEncoding = readPcmEncoding(format)
+
             val fileDurationSec = if (format.containsKey(MediaFormat.KEY_DURATION)) {
                 format.getLong(MediaFormat.KEY_DURATION) / 1_000_000f
             } else {
@@ -129,7 +136,7 @@ object AudioFileTranscriber {
             codec.configure(format, null, null, 0)
             codec.start()
 
-            val targetRate = PolyphonicPianoTranscriber.TARGET_SAMPLE_RATE
+            val targetRate = BasicPitchPostProcessor.SAMPLE_RATE
             val expectedSamples = ceil((safeEnd - safeStart + 1f) * targetRate).toInt().coerceAtLeast(targetRate)
             var outBuffer = FloatArray(expectedSamples)
             var outCount = 0
@@ -179,30 +186,33 @@ object AudioFileTranscriber {
                         if (outFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
                             srcChannels = outFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
                         }
+                        pcmEncoding = readPcmEncoding(outFmt)
                     }
                     outIdx >= 0 -> {
                         val outByteBuf = codec.getOutputBuffer(outIdx)
                         val ptsUs = bufferInfo.presentationTimeUs
                         if (outByteBuf != null && bufferInfo.size > 0) {
-                            val ratio = srcSampleRate.toDouble() / targetRate.toDouble()
-                            val frameCount = bufferInfo.size / (2 * max(1, srcChannels))
+                            val bytesPerSample = bytesPerSampleForEncoding(pcmEncoding)
+                            val channels = max(1, srcChannels)
+                            val frameCount = bufferInfo.size / (bytesPerSample * channels)
                             val chunkDurUs = (frameCount * 1_000_000L) / max(1, srcSampleRate)
 
                             if (ptsUs + chunkDurUs >= startUs && ptsUs <= endUs) {
                                 outByteBuf.position(bufferInfo.offset)
                                 outByteBuf.limit(bufferInfo.offset + bufferInfo.size)
-                                val shortBuf = outByteBuf.slice().order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
-                                val channels = max(1, srcChannels)
+                                val slice = outByteBuf.slice().order(ByteOrder.LITTLE_ENDIAN)
+                                val ratio = srcSampleRate.toDouble() / targetRate.toDouble()
+
+                                val monoFrames = decodeBufferToMonoFloat(
+                                    slice = slice,
+                                    frameCount = frameCount,
+                                    channels = channels,
+                                    pcmEncoding = pcmEncoding
+                                )
 
                                 for (f in 0 until frameCount) {
                                     val frameTimeUs = ptsUs + (f * 1_000_000L) / max(1, srcSampleRate)
-                                    var monoSum = 0f
-                                    for (ch in 0 until channels) {
-                                        if (shortBuf.hasRemaining()) {
-                                            monoSum += shortBuf.get() / 32768f
-                                        }
-                                    }
-                                    val mono = monoSum / channels.toFloat()
+                                    val mono = monoFrames[f]
 
                                     if (frameTimeUs in startUs..endUs) {
                                         resamplePhase += 1.0
@@ -255,19 +265,87 @@ object AudioFileTranscriber {
     }
 
     /**
-     * Envía el archivo de audio real a un servidor Demucs configurado por el usuario mediante
-     * multipart/form-data y guarda el audio separado devuelto en un archivo temporal local.
-     * Nunca simula la separación si el servidor no responde o la URL es inválida.
+     * Escribe un arreglo PCM mono float [-1f..1f] como archivo WAV PCM 16-bit estándar
+     * para enviar únicamente el fragmento elegido al servidor Demucs.
+     */
+    fun writeMonoWavFile(pcmMono: FloatArray, sampleRate: Int, outFile: File) {
+        val dataSize = pcmMono.size * 2
+        val byteRate = sampleRate * 2
+        FileOutputStream(outFile).use { fos ->
+            val header = ByteArray(44)
+            fun putAscii(offset: Int, text: String) {
+                for (i in text.indices) header[offset + i] = text[i].code.toByte()
+            }
+            fun putIntLE(offset: Int, v: Int) {
+                header[offset] = (v and 0xFF).toByte()
+                header[offset + 1] = ((v ushr 8) and 0xFF).toByte()
+                header[offset + 2] = ((v ushr 16) and 0xFF).toByte()
+                header[offset + 3] = ((v ushr 24) and 0xFF).toByte()
+            }
+            fun putShortLE(offset: Int, v: Int) {
+                header[offset] = (v and 0xFF).toByte()
+                header[offset + 1] = ((v ushr 8) and 0xFF).toByte()
+            }
+
+            putAscii(0, "RIFF")
+            putIntLE(4, 36 + dataSize)
+            putAscii(8, "WAVE")
+            putAscii(12, "fmt ")
+            putIntLE(16, 16)          // Subchunk1Size (PCM)
+            putShortLE(20, 1)         // AudioFormat = 1 (PCM)
+            putShortLE(22, 1)         // NumChannels = 1 (Mono)
+            putIntLE(24, sampleRate)
+            putIntLE(28, byteRate)
+            putShortLE(32, 2)         // BlockAlign
+            putShortLE(34, 16)        // BitsPerSample
+            putAscii(36, "data")
+            putIntLE(40, dataSize)
+            fos.write(header)
+
+            val chunk = ByteArray(8192)
+            var chunkPos = 0
+            for (s in pcmMono) {
+                val sampleInt = (s.coerceIn(-1f, 1f) * Short.MAX_VALUE).toInt().coerceIn(-32768, 32767)
+                chunk[chunkPos++] = (sampleInt and 0xFF).toByte()
+                chunk[chunkPos++] = ((sampleInt ushr 8) and 0xFF).toByte()
+                if (chunkPos == chunk.size) {
+                    fos.write(chunk, 0, chunkPos)
+                    chunkPos = 0
+                }
+            }
+            if (chunkPos > 0) {
+                fos.write(chunk, 0, chunkPos)
+            }
+        }
+    }
+
+    /**
+     * Envía un archivo de audio (idealmente solo el fragmento WAV recortado) al servidor Demucs propio.
+     *
+     * Contrato del servidor:
+     * - `POST <url>` con `Content-Type: multipart/form-data` y campo de archivo `file`.
+     * - Respuesta HTTP 200 con cuerpo binario de audio (`audio/wav`, `audio/mpeg`, `audio/flac`, `audio/ogg`).
+     * - Valida tamaño máximo ([MAX_DEMUCS_UPLOAD_BYTES] = 25 MB) antes de subir y nunca simula la separación.
      */
     fun separateVocalsViaDemucsServer(
         context: Context,
-        uri: Uri,
-        fileName: String,
+        localFile: File,
+        uploadFileName: String,
         serverUrl: String
     ): File {
         val trimmedUrl = serverUrl.trim()
-        require(trimmedUrl.startsWith("http://") || trimmedUrl.startsWith("https://")) {
-            "Configura una URL válida de servidor Demucs (http:// o https://) en Ajustes, o sube un stem ya separado."
+        require(trimmedUrl.startsWith("https://") || trimmedUrl.startsWith("http://")) {
+            "Configura una URL válida de servidor Demucs (se recomienda https://) en Ajustes, o sube un stem ya separado."
+        }
+        val fileBytes = localFile.length()
+        if (fileBytes <= 0L) {
+            throw IllegalStateException("El fragmento de audio a enviar al servidor Demucs está vacío.")
+        }
+        if (fileBytes > MAX_DEMUCS_UPLOAD_BYTES) {
+            val mb = fileBytes / (1024f * 1024f)
+            throw IllegalStateException(
+                "El archivo/fragmento pesa ${String.format("%.1f", mb)} MB y supera el límite seguro de 25 MB para Demucs. Acorta el rango de inicio a fin."
+            )
         }
 
         val boundary = "----NotaFlowDemucs${System.currentTimeMillis()}"
@@ -282,14 +360,11 @@ object AudioFileTranscriber {
         }
 
         try {
-            val inputStream = context.contentResolver.openInputStream(uri)
-                ?: throw IllegalStateException("No se pudo abrir el archivo de audio para enviarlo a Demucs.")
-
             DataOutputStream(connection.outputStream).use { out ->
                 out.writeBytes("--$boundary\r\n")
-                out.writeBytes("Content-Disposition: form-data; name=\"file\"; filename=\"$fileName\"\r\n")
-                out.writeBytes("Content-Type: application/octet-stream\r\n\r\n")
-                inputStream.use { input ->
+                out.writeBytes("Content-Disposition: form-data; name=\"file\"; filename=\"$uploadFileName\"\r\n")
+                out.writeBytes("Content-Type: audio/wav\r\n\r\n")
+                FileInputStream(localFile).use { input ->
                     val chunk = ByteArray(16 * 1024)
                     while (true) {
                         val read = input.read(chunk)
@@ -312,6 +387,15 @@ object AudioFileTranscriber {
             }
 
             val contentType = connection.contentType.orEmpty().lowercase()
+            if (contentType.startsWith("text/") || contentType.contains("json")) {
+                val textResp = runCatching {
+                    connection.inputStream.bufferedReader().readText().take(180)
+                }.getOrNull().orEmpty()
+                throw IllegalStateException(
+                    "El servidor Demucs devolvió $contentType en lugar de audio binario${if (textResp.isNotBlank()) ": $textResp" else ""}."
+                )
+            }
+
             val ext = when {
                 contentType.contains("mpeg") || contentType.contains("mp3") -> "mp3"
                 contentType.contains("flac") -> "flac"
@@ -331,7 +415,7 @@ object AudioFileTranscriber {
             }
             if (outFile.length() < 1024L) {
                 outFile.delete()
-                throw IllegalStateException("El servidor Demucs devolvió una respuesta vacía o no válida.")
+                throw IllegalStateException("El servidor Demucs devolvió una respuesta vacía o corrupta.")
             }
             return outFile
         } catch (e: IllegalArgumentException) {
@@ -345,6 +429,78 @@ object AudioFileTranscriber {
         } finally {
             connection.disconnect()
         }
+    }
+
+    internal fun readPcmEncoding(format: MediaFormat): Int {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N &&
+            format.containsKey(MediaFormat.KEY_PCM_ENCODING)
+        ) {
+            format.getInteger(MediaFormat.KEY_PCM_ENCODING)
+        } else {
+            AudioFormat.ENCODING_PCM_16BIT
+        }
+    }
+
+    internal fun bytesPerSampleForEncoding(pcmEncoding: Int): Int {
+        return when (pcmEncoding) {
+            AudioFormat.ENCODING_PCM_16BIT -> 2
+            AudioFormat.ENCODING_PCM_FLOAT -> 4
+            AudioFormat.ENCODING_PCM_8BIT -> 1
+            else -> throw IllegalStateException(
+                "Codificación PCM no soportada por el decodificador (código $pcmEncoding). Convierte el archivo a WAV/MP3/FLAC PCM 16-bit o Float 32-bit."
+            )
+        }
+    }
+
+    internal fun decodeBufferToMonoFloat(
+        slice: java.nio.ByteBuffer,
+        frameCount: Int,
+        channels: Int,
+        pcmEncoding: Int
+    ): FloatArray {
+        val out = FloatArray(frameCount)
+        val chCount = max(1, channels)
+        when (pcmEncoding) {
+            AudioFormat.ENCODING_PCM_16BIT -> {
+                val sb = slice.asShortBuffer()
+                for (f in 0 until frameCount) {
+                    var sum = 0f
+                    for (c in 0 until chCount) {
+                        if (sb.hasRemaining()) sum += sb.get() / 32768f
+                    }
+                    out[f] = (sum / chCount.toFloat()).coerceIn(-1f, 1f)
+                }
+            }
+            AudioFormat.ENCODING_PCM_FLOAT -> {
+                val fb = slice.asFloatBuffer()
+                for (f in 0 until frameCount) {
+                    var sum = 0f
+                    for (c in 0 until chCount) {
+                        if (fb.hasRemaining()) {
+                            val v = fb.get()
+                            sum += if (v.isFinite()) v.coerceIn(-1f, 1f) else 0f
+                        }
+                    }
+                    out[f] = (sum / chCount.toFloat()).coerceIn(-1f, 1f)
+                }
+            }
+            AudioFormat.ENCODING_PCM_8BIT -> {
+                for (f in 0 until frameCount) {
+                    var sum = 0f
+                    for (c in 0 until chCount) {
+                        if (slice.hasRemaining()) {
+                            val unsigned = slice.get().toInt() and 0xFF
+                            sum += (unsigned - 128) / 128f
+                        }
+                    }
+                    out[f] = (sum / chCount.toFloat()).coerceIn(-1f, 1f)
+                }
+            }
+            else -> throw IllegalStateException(
+                "Formato PCM no soportado (código $pcmEncoding). Usa PCM 16-bit o PCM Float 32-bit."
+            )
+        }
+        return out
     }
 
     private fun findAudioTrack(extractor: MediaExtractor): Int {

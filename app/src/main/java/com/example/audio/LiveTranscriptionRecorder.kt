@@ -18,31 +18,58 @@ import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.log10
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.sqrt
+
+data class LiveAudioWindow(
+    val pcm22kMono: FloatArray,
+    val windowOffsetSec: Float,
+    val elapsedSec: Float,
+    val capturedAtNanos: Long,
+    val isFinalPartial: Boolean = false
+)
 
 /**
  * Captura de micrófono en tiempo real orientada a piano acústico / bocina.
  *
  * - Usa [MediaRecorder.AudioSource.UNPROCESSED] (API 24+) o [MediaRecorder.AudioSource.VOICE_RECOGNITION]
  *   y desactiva explícitamente AEC, NS y AGC para no destruir el timbre ni el sostenido del piano.
- * - Aplica filtro pasa-altos suave a 20 Hz.
- * - Convierte la señal a mono 22,050 Hz con filtro antialiasing y entrega ventanas deslizantes
- *   de 2.0 s cada 0.5 s al motor polifónico sin bloquear el hilo de interfaz.
+ * - Aplica filtro pasa-altos suave a 20 Hz y convierte a mono 22,050 Hz con antialiasing.
+ * - Emite ventanas de longitud exacta compatible con Basic Pitch (`43,844` muestras = ~1.988 s) cada 0.5 s.
+ * - Al detenerse con [stopAndFlush], entrega la ventana parcial final acumulada para no perder el último segundo.
  */
 class LiveTranscriptionRecorder {
+
+    companion object {
+        const val TARGET_SAMPLE_RATE = BasicPitchPostProcessor.SAMPLE_RATE // 22050 Hz
+        const val WINDOW_SAMPLES = BasicPitchPostProcessor.AUDIO_N_SAMPLES // 43844 (~1.988 s)
+        const val HOP_SAMPLES = 11025                                      // 0.5 s @ 22050 Hz
+    }
 
     private var recordJob: Job? = null
     @Volatile
     private var isRunning = false
 
+    private val ringLock = Any()
+    private val ringBuffer = FloatArray(WINDOW_SAMPLES)
+    private var ringWritePos = 0
+    private var total22kSamples: Long = 0L
+    private var lastDispatchedSampleTotal: Long = 0L
+
     @SuppressLint("MissingPermission")
     fun start(
         scope: CoroutineScope,
         onLevelUpdate: (InputLevelMeter, Float) -> Unit,
-        onWindowReady: (pcm22kWindow: FloatArray, windowOffsetSec: Float, elapsedSec: Float) -> Unit,
+        onWindowReady: (LiveAudioWindow) -> Unit,
         onError: (String) -> Unit
     ) {
         stop()
+        synchronized(ringLock) {
+            ringBuffer.fill(0f)
+            ringWritePos = 0
+            total22kSamples = 0L
+            lastDispatchedSampleTotal = 0L
+        }
         isRunning = true
 
         recordJob = scope.launch(Dispatchers.IO) {
@@ -85,21 +112,12 @@ class LiveTranscriptionRecorder {
                     return@launch
                 }
 
-                val targetRate = PolyphonicPianoTranscriber.TARGET_SAMPLE_RATE
-                val hpFilter = HighPassFilter20Hz(targetRate)
-                val decimationRatio = captureRate.toDouble() / targetRate.toDouble()
-
+                val hpFilter = HighPassFilter20Hz(TARGET_SAMPLE_RATE)
+                val decimationRatio = captureRate.toDouble() / TARGET_SAMPLE_RATE.toDouble()
                 val readChunkSamples = max(512, captureRate / 20) // ~50 ms por lectura para medidor VU fluido
                 val pcmShort = ShortArray(readChunkSamples)
 
-                val windowSize = PolyphonicPianoTranscriber.WINDOW_SAMPLES // 2.0 s @ 22050 Hz
-                val hopSize = PolyphonicPianoTranscriber.HOP_SAMPLES       // 0.5 s @ 22050 Hz
-                val ringBuffer = FloatArray(windowSize)
-                var ringWritePos = 0
-                var total22kSamples: Long = 0L
                 var samplesSinceLastHop = 0
-
-                // Acumulador de fase para remuestreo exacto cuando captureRate != 22050
                 var resamplePhase = 0.0
                 var prevSample = 0f
 
@@ -110,79 +128,82 @@ class LiveTranscriptionRecorder {
                     var sumSq = 0.0
                     var peak = 0f
 
-                    // Remuestreo a 22,050 Hz + filtro pasa-altos 20 Hz + medición RMS/Peak real
-                    if (captureRate == targetRate) {
-                        for (i in 0 until readCount) {
-                            val raw = pcmShort[i] / 32768f
-                            val filtered = hpFilter.processSample(raw)
-                            val a = abs(filtered)
-                            if (a > peak) peak = a
-                            sumSq += filtered * filtered
+                    synchronized(ringLock) {
+                        if (captureRate == TARGET_SAMPLE_RATE) {
+                            for (i in 0 until readCount) {
+                                val raw = pcmShort[i] / 32768f
+                                val filtered = hpFilter.processSample(raw)
+                                val a = abs(filtered)
+                                if (a > peak) peak = a
+                                sumSq += filtered * filtered
 
-                            ringBuffer[ringWritePos] = filtered
-                            ringWritePos = (ringWritePos + 1) % windowSize
-                            total22kSamples++
-                            samplesSinceLastHop++
-                        }
-                    } else if (captureRate == targetRate * 2) {
-                        // Caso más común: 44,100 Hz -> 22,050 Hz con promedio antialiasing de 2 muestras
-                        var i = 0
-                        while (i + 1 < readCount) {
-                            val s0 = pcmShort[i] / 32768f
-                            val s1 = pcmShort[i + 1] / 32768f
-                            val avg = (s0 + s1) * 0.5f
-                            val filtered = hpFilter.processSample(avg)
-                            val a = max(abs(s0), abs(s1))
-                            if (a > peak) peak = a
-                            sumSq += filtered * filtered
-
-                            ringBuffer[ringWritePos] = filtered
-                            ringWritePos = (ringWritePos + 1) % windowSize
-                            total22kSamples++
-                            samplesSinceLastHop++
-                            i += 2
-                        }
-                    } else {
-                        // Remuestreo lineal general (p. ej. 48,000 Hz -> 22,050 Hz)
-                        for (i in 0 until readCount) {
-                            val cur = pcmShort[i] / 32768f
-                            val a = abs(cur)
-                            if (a > peak) peak = a
-                            sumSq += cur * cur
-
-                            resamplePhase += 1.0
-                            while (resamplePhase >= decimationRatio) {
-                                resamplePhase -= decimationRatio
-                                val frac = (1.0 - (resamplePhase / decimationRatio)).toFloat().coerceIn(0f, 1f)
-                                val interp = prevSample + (cur - prevSample) * frac
-                                val filtered = hpFilter.processSample(interp)
                                 ringBuffer[ringWritePos] = filtered
-                                ringWritePos = (ringWritePos + 1) % windowSize
+                                ringWritePos = (ringWritePos + 1) % WINDOW_SAMPLES
                                 total22kSamples++
                                 samplesSinceLastHop++
                             }
-                            prevSample = cur
+                        } else if (captureRate == TARGET_SAMPLE_RATE * 2) {
+                            // 44,100 Hz -> 22,050 Hz con promedio antialiasing de 2 muestras
+                            var i = 0
+                            while (i + 1 < readCount) {
+                                val s0 = pcmShort[i] / 32768f
+                                val s1 = pcmShort[i + 1] / 32768f
+                                val avg = (s0 + s1) * 0.5f
+                                val filtered = hpFilter.processSample(avg)
+                                val a = max(abs(s0), abs(s1))
+                                if (a > peak) peak = a
+                                sumSq += filtered * filtered
+
+                                ringBuffer[ringWritePos] = filtered
+                                ringWritePos = (ringWritePos + 1) % WINDOW_SAMPLES
+                                total22kSamples++
+                                samplesSinceLastHop++
+                                i += 2
+                            }
+                        } else {
+                            // Remuestreo lineal general (ej. 48,000 Hz -> 22,050 Hz)
+                            for (i in 0 until readCount) {
+                                val cur = pcmShort[i] / 32768f
+                                val a = abs(cur)
+                                if (a > peak) peak = a
+                                sumSq += cur * cur
+
+                                resamplePhase += 1.0
+                                while (resamplePhase >= decimationRatio) {
+                                    resamplePhase -= decimationRatio
+                                    val frac = (1.0 - (resamplePhase / decimationRatio)).toFloat().coerceIn(0f, 1f)
+                                    val interp = prevSample + (cur - prevSample) * frac
+                                    val filtered = hpFilter.processSample(interp)
+                                    ringBuffer[ringWritePos] = filtered
+                                    ringWritePos = (ringWritePos + 1) % WINDOW_SAMPLES
+                                    total22kSamples++
+                                    samplesSinceLastHop++
+                                }
+                                prevSample = cur
+                            }
                         }
                     }
 
-                    val rmsDenom = if (captureRate == targetRate * 2) max(1, readCount / 2) else readCount
+                    val rmsDenom = if (captureRate == TARGET_SAMPLE_RATE * 2) max(1, readCount / 2) else readCount
                     val rms = sqrt(sumSq / rmsDenom.toDouble()).toFloat()
                     val meter = buildLevelMeter(rms, peak)
-                    val elapsedSec = total22kSamples.toFloat() / targetRate.toFloat()
+                    val elapsedSec = synchronized(ringLock) {
+                        total22kSamples.toFloat() / TARGET_SAMPLE_RATE.toFloat()
+                    }
                     onLevelUpdate(meter, elapsedSec)
 
-                    // Disparar ventana deslizante cada 0.5 s una vez que hay al menos 1.0 s capturado
-                    if (samplesSinceLastHop >= hopSize && total22kSamples >= hopSize * 2L) {
-                        samplesSinceLastHop %= hopSize
-                        val validCount = minOf(total22kSamples.toInt(), windowSize)
-                        val orderedWindow = FloatArray(validCount)
-                        val startIdx = (ringWritePos - validCount + windowSize) % windowSize
-                        for (k in 0 until validCount) {
-                            orderedWindow[k] = ringBuffer[(startIdx + k) % windowSize]
+                    // Disparar ventana deslizante cada 0.5 s cuando haya al menos 0.75 s acumulado
+                    val windowToEmit: LiveAudioWindow? = synchronized(ringLock) {
+                        if (samplesSinceLastHop >= HOP_SAMPLES && total22kSamples >= (TARGET_SAMPLE_RATE * 3L) / 4L) {
+                            samplesSinceLastHop %= HOP_SAMPLES
+                            lastDispatchedSampleTotal = total22kSamples
+                            snapshotRingLocked(isFinalPartial = false)
+                        } else {
+                            null
                         }
-                        val windowOffsetSec = ((total22kSamples - validCount).coerceAtLeast(0L)).toFloat() /
-                            targetRate.toFloat()
-                        onWindowReady(orderedWindow, windowOffsetSec, elapsedSec)
+                    }
+                    if (windowToEmit != null) {
+                        onWindowReady(windowToEmit)
                     }
                 }
             } catch (e: SecurityException) {
@@ -208,10 +229,51 @@ class LiveTranscriptionRecorder {
         }
     }
 
+    /**
+     * Detiene la grabación y devuelve la ventana final (completa o parcial) si contiene
+     * audio aún no procesado desde el último salto, evitando perder el último segundo.
+     */
+    fun stopAndFlush(): LiveAudioWindow? {
+        isRunning = false
+        recordJob?.cancel()
+        recordJob = null
+
+        return synchronized(ringLock) {
+            val unprocessedSamples = total22kSamples - lastDispatchedSampleTotal
+            // Emitir si hay al menos ~100 ms nuevos o si nunca se llegó a disparar ninguna ventana
+            val minFinalSamples = (TARGET_SAMPLE_RATE / 10).toLong() // ~100 ms
+            if (total22kSamples >= minFinalSamples && (unprocessedSamples >= minFinalSamples || lastDispatchedSampleTotal == 0L)) {
+                lastDispatchedSampleTotal = total22kSamples
+                snapshotRingLocked(isFinalPartial = true)
+            } else {
+                null
+            }
+        }
+    }
+
     fun stop() {
         isRunning = false
         recordJob?.cancel()
         recordJob = null
+    }
+
+    private fun snapshotRingLocked(isFinalPartial: Boolean): LiveAudioWindow {
+        val validCount = min(total22kSamples.toInt(), WINDOW_SAMPLES)
+        val orderedWindow = FloatArray(validCount)
+        val startIdx = (ringWritePos - validCount + WINDOW_SAMPLES) % WINDOW_SAMPLES
+        for (k in 0 until validCount) {
+            orderedWindow[k] = ringBuffer[(startIdx + k) % WINDOW_SAMPLES]
+        }
+        val windowOffsetSec = ((total22kSamples - validCount).coerceAtLeast(0L)).toFloat() /
+            TARGET_SAMPLE_RATE.toFloat()
+        val elapsedSec = total22kSamples.toFloat() / TARGET_SAMPLE_RATE.toFloat()
+        return LiveAudioWindow(
+            pcm22kMono = orderedWindow,
+            windowOffsetSec = windowOffsetSec,
+            elapsedSec = elapsedSec,
+            capturedAtNanos = System.nanoTime(),
+            isFinalPartial = isFinalPartial
+        )
     }
 
     @SuppressLint("MissingPermission")

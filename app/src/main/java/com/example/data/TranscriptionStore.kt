@@ -3,6 +3,7 @@ package com.example.data
 import android.content.Context
 import com.example.model.Piano88Theory
 import com.example.model.TranscribedNote
+import com.example.model.TranscriptionEngineType
 import com.example.model.TranscriptionSession
 import com.example.model.TranscriptionSettings
 import org.json.JSONArray
@@ -23,7 +24,11 @@ class TranscriptionStore(context: Context) {
             val root = JSONObject(file.readText(Charsets.UTF_8))
             val settingsObj = root.optJSONObject("settings")
             val settings = if (settingsObj != null) {
+                val engineName = settingsObj.optString("engineType", TranscriptionEngineType.BASIC_PITCH.name)
+                val engineType = runCatching { TranscriptionEngineType.valueOf(engineName) }
+                    .getOrDefault(TranscriptionEngineType.BASIC_PITCH)
                 TranscriptionSettings(
+                    engineType = engineType,
                     sensitivity = settingsObj.optDouble("sensitivity", 0.55).toFloat().coerceIn(0.15f, 0.90f),
                     minDurationMs = settingsObj.optInt("minDurationMs", 120).coerceIn(50, 500),
                     suppressOctaveHarmonics = settingsObj.optBoolean("suppressOctaveHarmonics", true),
@@ -79,6 +84,7 @@ class TranscriptionStore(context: Context) {
                 put(
                     "settings",
                     JSONObject().apply {
+                        put("engineType", session.settings.engineType.name)
                         put("sensitivity", session.settings.sensitivity.toDouble())
                         put("minDurationMs", session.settings.minDurationMs)
                         put("suppressOctaveHarmonics", session.settings.suppressOctaveHarmonics)

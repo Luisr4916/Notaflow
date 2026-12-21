@@ -50,7 +50,23 @@ data class TranscribedNote(
         get() = if (midi < 60) SuggestedHand.LEFT else SuggestedHand.RIGHT
 }
 
+enum class TranscriptionEngineType(
+    val displayName: String,
+    val badgeLabel: String
+) {
+    BASIC_PITCH(
+        displayName = "Basic Pitch (recomendado)",
+        badgeLabel = "Basic Pitch · ONNX"
+    ),
+    DSP_EXPERIMENTAL(
+        displayName = "DSP experimental (menor precisión)",
+        badgeLabel = "DSP experimental · menor precisión"
+    )
+}
+
 data class TranscriptionSettings(
+    /** Motor de transcripción seleccionado. Predeterminado: Basic Pitch oficial. */
+    val engineType: TranscriptionEngineType = TranscriptionEngineType.BASIC_PITCH,
     /** Sensibilidad de detección: 0.15 (estricta) a 0.90 (alta). */
     val sensitivity: Float = 0.55f,
     /** Duración mínima para evitar notas fantasma (por defecto 120 ms). */

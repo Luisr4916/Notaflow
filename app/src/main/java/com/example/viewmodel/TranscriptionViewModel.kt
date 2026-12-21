@@ -5,8 +5,12 @@ import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.audio.AudioFileTranscriber
+import com.example.audio.BasicPitchEngine
+import com.example.audio.BasicPitchPostProcessor
+import com.example.audio.DspFallbackEngine
+import com.example.audio.LiveAudioWindow
 import com.example.audio.LiveTranscriptionRecorder
-import com.example.audio.PolyphonicPianoTranscriber
+import com.example.audio.TranscriptionEngine
 import com.example.audio.TranscriptionPlayer
 import com.example.data.TranscriptionExporter
 import com.example.data.TranscriptionStore
@@ -16,21 +20,25 @@ import com.example.model.InputLevelStatus
 import com.example.model.Piano88Theory
 import com.example.model.PianoLesson
 import com.example.model.TranscribedNote
+import com.example.model.TranscriptionEngineType
 import com.example.model.TranscriptionMode
 import com.example.model.TranscriptionSession
 import com.example.model.TranscriptionSettings
 import com.example.model.TranscriptionVisualTab
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.max
 
 enum class ExportFormat(val mimeType: String, val extension: String) {
@@ -39,13 +47,26 @@ enum class ExportFormat(val mimeType: String, val extension: String) {
     DO_RE_MI_TXT("text/plain", "txt")
 }
 
+enum class ModelLoadStatus {
+    LOADING,
+    READY,
+    FAILED
+}
+
 data class TranscriptionUiState(
     val mode: TranscriptionMode = TranscriptionMode.LIVE,
     val visualTab: TranscriptionVisualTab = TranscriptionVisualTab.PIANO_ROLL,
     val session: TranscriptionSession = TranscriptionSession(),
-    // Estado en vivo
+    // Estado del motor Basic Pitch (nunca hace cambio silencioso a DSP)
+    val basicPitchStatus: ModelLoadStatus = ModelLoadStatus.LOADING,
+    val basicPitchError: String? = null,
+    // Estado en vivo + telemetría real de retraso y ventanas descartadas
     val isListening: Boolean = false,
+    val isFinalizingLive: Boolean = false,
     val liveElapsedSec: Float = 0f,
+    val estimatedLatencySec: Float = 1.5f,
+    val lastInferenceMs: Long = 0L,
+    val droppedWindowsCount: Int = 0,
     val inputLevel: InputLevelMeter = InputLevelMeter(),
     val activeMidiNotes: Set<Int> = emptySet(),
     // Estado modo archivo
@@ -60,13 +81,14 @@ data class TranscriptionUiState(
     val selectedNoteId: String? = null,
     val isPlayingBack: Boolean = false,
     val playheadSec: Float = 0f,
-    // Retroalimentación clara al usuario (nunca simula ni oculta errores)
+    // Retroalimentación clara al usuario
     val errorMessage: String? = null,
     val statusMessage: String? = null
 ) {
     val notes: List<TranscribedNote> get() = session.notes
     val settings: TranscriptionSettings get() = session.settings
-    val isEditable: Boolean get() = !isListening && !isProcessingFile
+    val activeEngineType: TranscriptionEngineType get() = settings.engineType
+    val isEditable: Boolean get() = !isListening && !isFinalizingLive && !isProcessingFile
     val selectedNote: TranscribedNote? get() = notes.firstOrNull { it.id == selectedNoteId }
     val timelineDurationSec: Float
         get() = max(
@@ -77,26 +99,114 @@ data class TranscriptionUiState(
 
 /**
  * ViewModel del estudio de Transcripción de Piano en Vivo y Modo Archivo.
- * - Ejecuta todo el DSP y decodificación en hilos de fondo ([Dispatchers.Default] / [Dispatchers.IO]).
- * - Nunca inventa notas ni consulta a Gemini; si hay error de micrófono, archivo o servidor Demucs,
- *   lo expone claramente en español.
+ *
+ * - Motor principal: [BasicPitchEngine] (modelo oficial Basic Pitch ONNX).
+ * - Motor de respaldo manual: [DspFallbackEngine] ("DSP experimental, menor precisión").
+ *   Si Basic Pitch no carga, muestra error claro y botón manual para cambiar a DSP — NUNCA cambia en silencio.
+ * - En vivo usa ranura conflated de última ventana (descarta ventanas atrasadas sin acumular cola infinita),
+ *   mide el retraso real estimado por ventana y al pulsar Detener procesa la ventana final parcial.
  */
 class TranscriptionViewModel(
-    private val appContext: Context
+    private val appContext: Context,
+    private val basicPitchEngine: TranscriptionEngine = BasicPitchEngine(appContext),
+    private val dspFallbackEngine: TranscriptionEngine = DspFallbackEngine()
 ) : ViewModel() {
 
     private val store = TranscriptionStore(appContext)
-    private val transcriber = PolyphonicPianoTranscriber()
     private val recorder = LiveTranscriptionRecorder()
     private val player = TranscriptionPlayer()
 
-    private val analysisMutex = Mutex()
     private var fileJob: Job? = null
+    private var liveWorkerJob: Job? = null
+    private var finalizeJob: Job? = null
+
+    // Ranura conflated sin cola infinita: siempre conserva solo la ventana más reciente
+    private var liveSignalChannel: Channel<Unit>? = null
+    private val latestPendingWindow = AtomicReference<LiveAudioWindow?>(null)
+    private val workerBusy = AtomicBoolean(false)
+    private val droppedCounter = AtomicInteger(0)
 
     private val _uiState = MutableStateFlow(
         TranscriptionUiState(session = store.loadLastSession())
     )
     val uiState: StateFlow<TranscriptionUiState> = _uiState.asStateFlow()
+
+    init {
+        preloadBasicPitchModel()
+    }
+
+    fun preloadBasicPitchModel() {
+        _uiState.update { it.copy(basicPitchStatus = ModelLoadStatus.LOADING, basicPitchError = null) }
+        viewModelScope.launch(Dispatchers.IO) {
+            val result = basicPitchEngine.ensureLoaded()
+            result.fold(
+                onSuccess = {
+                    _uiState.update {
+                        it.copy(
+                            basicPitchStatus = ModelLoadStatus.READY,
+                            basicPitchError = null
+                        )
+                    }
+                },
+                onFailure = { err ->
+                    _uiState.update {
+                        it.copy(
+                            basicPitchStatus = ModelLoadStatus.FAILED,
+                            basicPitchError = err.message
+                                ?: "No se pudo cargar el modelo oficial Basic Pitch (ONNX)."
+                        )
+                    }
+                }
+            )
+        }
+    }
+
+    fun selectEngine(engineType: TranscriptionEngineType) {
+        if (_uiState.value.isListening || _uiState.value.isProcessingFile) return
+        _uiState.update { state ->
+            state.copy(
+                errorMessage = null,
+                statusMessage = "Motor seleccionado: ${engineType.displayName}.",
+                session = state.session.copy(
+                    settings = state.session.settings.copy(engineType = engineType)
+                )
+            )
+        }
+        persistCurrentSession()
+        if (engineType == TranscriptionEngineType.BASIC_PITCH && _uiState.value.basicPitchStatus != ModelLoadStatus.READY) {
+            preloadBasicPitchModel()
+        }
+    }
+
+    private fun resolveActiveEngineOrReportError(): TranscriptionEngine? {
+        return when (_uiState.value.activeEngineType) {
+            TranscriptionEngineType.BASIC_PITCH -> {
+                if (basicPitchEngine.isLoaded) {
+                    basicPitchEngine
+                } else {
+                    val res = basicPitchEngine.ensureLoaded()
+                    if (res.isSuccess) {
+                        _uiState.update {
+                            it.copy(basicPitchStatus = ModelLoadStatus.READY, basicPitchError = null)
+                        }
+                        basicPitchEngine
+                    } else {
+                        val msg = res.exceptionOrNull()?.message
+                            ?: "No se pudo cargar Basic Pitch (ONNX)."
+                        _uiState.update {
+                            it.copy(
+                                basicPitchStatus = ModelLoadStatus.FAILED,
+                                basicPitchError = msg,
+                                errorMessage = "$msg Puedes reintentar o activar manualmente el «DSP experimental» en Ajustes."
+                            )
+                        }
+                        null
+                    }
+                }
+            }
+            TranscriptionEngineType.DSP_EXPERIMENTAL -> dspFallbackEngine
+        }
+    }
 
     fun setMode(mode: TranscriptionMode) {
         if (_uiState.value.isListening) stopLiveListening()
@@ -124,112 +234,234 @@ class TranscriptionViewModel(
     fun startLiveListening() {
         stopPlayback()
         fileJob?.cancel()
+        finalizeJob?.cancel()
 
-        val currentSettings = _uiState.value.settings
-        val freshSession = TranscriptionSession(
-            title = "Transcripción en vivo",
-            sourceLabel = "Micrófono (en vivo)",
-            notes = emptyList(),
-            totalDurationSec = 0f,
-            settings = currentSettings,
-            updatedAtMs = System.currentTimeMillis()
-        )
+        viewModelScope.launch(Dispatchers.IO) {
+            val engine = resolveActiveEngineOrReportError() ?: return@launch
 
-        _uiState.update {
-            it.copy(
-                mode = TranscriptionMode.LIVE,
-                session = freshSession,
-                isListening = true,
-                liveElapsedSec = 0f,
-                selectedNoteId = null,
-                playheadSec = 0f,
-                activeMidiNotes = emptySet(),
-                errorMessage = null,
-                statusMessage = null
+            val currentSettings = _uiState.value.settings
+            val freshSession = TranscriptionSession(
+                title = "Transcripción en vivo",
+                sourceLabel = "Micrófono · ${engine.engineType.badgeLabel}",
+                notes = emptyList(),
+                totalDurationSec = 0f,
+                settings = currentSettings,
+                updatedAtMs = System.currentTimeMillis()
             )
-        }
 
-        recorder.start(
-            scope = viewModelScope,
-            onLevelUpdate = { meter, elapsedSec ->
-                _uiState.update { state ->
-                    if (!state.isListening) state
-                    else state.copy(
-                        inputLevel = meter,
-                        liveElapsedSec = elapsedSec,
-                        session = state.session.copy(
-                            totalDurationSec = max(state.session.totalDurationSec, elapsedSec)
-                        )
-                    )
-                }
-            },
-            onWindowReady = { pcmWindow, windowOffsetSec, elapsedSec ->
-                viewModelScope.launch(Dispatchers.Default) {
-                    analysisMutex.withLock {
+            droppedCounter.set(0)
+            latestPendingWindow.set(null)
+            workerBusy.set(false)
+            liveSignalChannel?.close()
+            val signalChannel = Channel<Unit>(capacity = Channel.CONFLATED)
+            liveSignalChannel = signalChannel
+
+            _uiState.update {
+                it.copy(
+                    mode = TranscriptionMode.LIVE,
+                    session = freshSession,
+                    isListening = true,
+                    isFinalizingLive = false,
+                    liveElapsedSec = 0f,
+                    estimatedLatencySec = 1.5f,
+                    lastInferenceMs = 0L,
+                    droppedWindowsCount = 0,
+                    selectedNoteId = null,
+                    playheadSec = 0f,
+                    activeMidiNotes = emptySet(),
+                    errorMessage = null,
+                    statusMessage = null
+                )
+            }
+
+            // Un solo trabajador en Dispatchers.Default: siempre analiza la ventana más reciente y descarta las viejas
+            liveWorkerJob?.cancel()
+            liveWorkerJob = viewModelScope.launch(Dispatchers.Default) {
+                var smoothedInferenceMs = 0f
+                for (unit in signalChannel) {
+                    val window = latestPendingWindow.getAndSet(null) ?: continue
+                    if (!_uiState.value.isListening) break
+                    workerBusy.set(true)
+                    try {
+                        val t0 = System.nanoTime()
                         val settings = _uiState.value.settings
-                        val windowNotes = transcriber.transcribeWindow(
-                            pcm22kMono = pcmWindow,
-                            windowOffsetSec = windowOffsetSec,
-                            settings = settings
+                        val windowNotes = engine.transcribeWindow(
+                            pcm22kMono = window.pcm22kMono,
+                            windowOffsetSec = window.windowOffsetSec,
+                            settings = settings,
+                            validLength = window.pcm22kMono.size
                         )
-                        val activeWindowEnd = windowOffsetSec +
-                            (pcmWindow.size.toFloat() / PolyphonicPianoTranscriber.TARGET_SAMPLE_RATE.toFloat())
+                        val t1 = System.nanoTime()
+                        val inferenceMs = (t1 - t0) / 1_000_000L
+                        val queueWaitMs = ((t0 - window.capturedAtNanos) / 1_000_000L).coerceAtLeast(0L)
+                        smoothedInferenceMs = if (smoothedInferenceMs <= 0f) {
+                            inferenceMs.toFloat()
+                        } else {
+                            smoothedInferenceMs * 0.70f + inferenceMs * 0.30f
+                        }
+
+                        // Retraso real estimado = ~mitad de salto (0.25s) + ventana de estabilización (~0.85s) + cola + inferencia
+                        val realLatencySec = (1.10f + (queueWaitMs + smoothedInferenceMs) / 1000f)
+                            .coerceIn(0.6f, 6.0f)
+
+                        val windowEndSec = window.windowOffsetSec +
+                            (window.pcm22kMono.size.toFloat() / BasicPitchPostProcessor.SAMPLE_RATE.toFloat())
                         val currentlySounding = windowNotes
-                            .filter { it.endSec >= activeWindowEnd - 0.35f }
+                            .filter { it.endSec >= windowEndSec - 0.35f }
                             .map { it.midi }
                             .toSet()
 
                         _uiState.update { state ->
                             if (!state.isListening) state
                             else {
-                                val merged = transcriber.mergeAndDeduplicate(
+                                val merged = engine.mergeAndDeduplicate(
                                     existing = state.session.notes,
                                     incoming = windowNotes,
                                     settings = settings
                                 )
                                 state.copy(
                                     activeMidiNotes = currentlySounding,
+                                    lastInferenceMs = inferenceMs,
+                                    estimatedLatencySec = realLatencySec,
+                                    droppedWindowsCount = droppedCounter.get(),
                                     session = state.session.copy(
                                         notes = merged,
-                                        totalDurationSec = max(state.session.totalDurationSec, elapsedSec),
+                                        totalDurationSec = max(state.session.totalDurationSec, window.elapsedSec),
                                         updatedAtMs = System.currentTimeMillis()
                                     )
                                 )
                             }
                         }
+                    } catch (e: Throwable) {
+                        _uiState.update {
+                            it.copy(
+                                errorMessage = "Error durante el análisis en vivo: ${e.localizedMessage ?: "error de inferencia"}"
+                            )
+                        }
+                    } finally {
+                        workerBusy.set(false)
                     }
                 }
-            },
-            onError = { err ->
-                _uiState.update {
-                    it.copy(
-                        isListening = false,
-                        inputLevel = InputLevelMeter(status = InputLevelStatus.IDLE),
-                        activeMidiNotes = emptySet(),
-                        errorMessage = err
-                    )
-                }
             }
-        )
-    }
 
-    fun stopLiveListening() {
-        recorder.stop()
-        val finalSession = _uiState.value.session.copy(updatedAtMs = System.currentTimeMillis())
-        _uiState.update {
-            it.copy(
-                isListening = false,
-                inputLevel = InputLevelMeter(status = InputLevelStatus.IDLE),
-                activeMidiNotes = emptySet(),
-                session = finalSession,
-                statusMessage = if (finalSession.notes.isNotEmpty()) {
-                    "Transcripción detenida: ${finalSession.notes.size} notas listas para editar, escuchar o exportar."
-                } else {
-                    "Escucha detenida. No se detectaron notas por encima del umbral de sensibilidad."
+            recorder.start(
+                scope = viewModelScope,
+                onLevelUpdate = { meter, elapsedSec ->
+                    _uiState.update { state ->
+                        if (!state.isListening) state
+                        else state.copy(
+                            inputLevel = meter,
+                            liveElapsedSec = elapsedSec,
+                            session = state.session.copy(
+                                totalDurationSec = max(state.session.totalDurationSec, elapsedSec)
+                            )
+                        )
+                    }
+                },
+                onWindowReady = { window ->
+                    // Si ya había una ventana pendiente sin procesar, la reemplazamos y contamos el descarte (sin cola infinita)
+                    val overwritten = latestPendingWindow.getAndSet(window)
+                    if (overwritten != null) {
+                        val drops = droppedCounter.incrementAndGet()
+                        _uiState.update { state ->
+                            if (!state.isListening) state else state.copy(droppedWindowsCount = drops)
+                        }
+                    }
+                    signalChannel.trySend(Unit)
+                },
+                onError = { err ->
+                    signalChannel.close()
+                    liveWorkerJob?.cancel()
+                    _uiState.update {
+                        it.copy(
+                            isListening = false,
+                            inputLevel = InputLevelMeter(status = InputLevelStatus.IDLE),
+                            activeMidiNotes = emptySet(),
+                            errorMessage = err
+                        )
+                    }
                 }
             )
         }
-        persistCurrentSession()
+    }
+
+    /**
+     * Al detener la escucha en vivo:
+     * 1. Extrae la ventana final parcial del micrófono ([LiveTranscriptionRecorder.stopAndFlush]).
+     * 2. Cierra la cola de ventanas en vivo y procesa la ventana final parcial.
+     * 3. Ejecuta el post-proceso de cierre ([TranscriptionEngine.finalizeLiveSession]) para no perder el último segundo.
+     */
+    fun stopLiveListening() {
+        val finalPartialWindow = recorder.stopAndFlush()
+        liveSignalChannel?.close()
+        liveSignalChannel = null
+        latestPendingWindow.set(null)
+        val prevWorker = liveWorkerJob
+        liveWorkerJob = null
+
+        val engine = if (_uiState.value.activeEngineType == TranscriptionEngineType.BASIC_PITCH && basicPitchEngine.isLoaded) {
+            basicPitchEngine
+        } else {
+            dspFallbackEngine
+        }
+
+        _uiState.update {
+            it.copy(
+                isListening = false,
+                isFinalizingLive = true,
+                inputLevel = InputLevelMeter(status = InputLevelStatus.IDLE),
+                activeMidiNotes = emptySet()
+            )
+        }
+
+        finalizeJob?.cancel()
+        finalizeJob = viewModelScope.launch(Dispatchers.Default) {
+            // Esperar a que termine la ventana que estaba en curso (si la había) antes de procesar la ventana final
+            runCatching { prevWorker?.join() }
+
+            val currentState = _uiState.value
+            val settings = currentState.settings
+            var notes = currentState.session.notes
+            var totalElapsed = max(currentState.liveElapsedSec, currentState.session.totalDurationSec)
+
+            if (finalPartialWindow != null && finalPartialWindow.pcm22kMono.isNotEmpty()) {
+                totalElapsed = max(totalElapsed, finalPartialWindow.elapsedSec)
+                runCatching {
+                    val tailNotes = engine.transcribeWindow(
+                        pcm22kMono = finalPartialWindow.pcm22kMono,
+                        windowOffsetSec = finalPartialWindow.windowOffsetSec,
+                        settings = settings,
+                        validLength = finalPartialWindow.pcm22kMono.size
+                    )
+                    notes = engine.mergeAndDeduplicate(notes, tailNotes, settings)
+                }
+            }
+
+            val closedNotes = engine.finalizeLiveSession(
+                notes = notes,
+                totalElapsedSec = totalElapsed,
+                settings = settings
+            )
+
+            val finalSession = _uiState.value.session.copy(
+                notes = closedNotes,
+                totalDurationSec = totalElapsed,
+                updatedAtMs = System.currentTimeMillis()
+            )
+
+            _uiState.update {
+                it.copy(
+                    isFinalizingLive = false,
+                    session = finalSession,
+                    statusMessage = if (closedNotes.isNotEmpty()) {
+                        "Transcripción finalizada (${engine.engineType.badgeLabel}): ${closedNotes.size} notas listas para editar, escuchar o exportar."
+                    } else {
+                        "Escucha detenida. No se detectaron notas por encima del umbral de sensibilidad."
+                    }
+                )
+            }
+            persistCurrentSession()
+        }
     }
 
     fun selectAudioFile(uri: Uri) {
@@ -291,73 +523,99 @@ class TranscriptionViewModel(
         stopPlayback()
         fileJob?.cancel()
         fileJob = viewModelScope.launch(Dispatchers.IO) {
-            var tempDemucsFile: File? = null
+            val engine = resolveActiveEngineOrReportError() ?: return@launch
+
+            var tempSegmentWav: File? = null
+            var tempDemucsStem: File? = null
             try {
                 val sourceUri = Uri.parse(meta.uriString)
-                var decodeUri = sourceUri
-                var sourceLabel = "Archivo: ${meta.displayName}"
+                var sourceLabel = "Archivo (${engine.engineType.badgeLabel}): ${meta.displayName}"
 
-                if (stateSnapshot.removeVocalsRequested) {
-                    _uiState.update {
-                        it.copy(
-                            isProcessingFile = true,
-                            processingStageLabel = "Enviando audio a tu servidor Demucs...",
-                            processingProgress = 0.08f,
-                            errorMessage = null,
-                            statusMessage = null
-                        )
-                    }
-                    tempDemucsFile = AudioFileTranscriber.separateVocalsViaDemucsServer(
-                        context = appContext,
-                        uri = sourceUri,
-                        fileName = meta.displayName,
-                        serverUrl = demucsUrl
-                    )
-                    decodeUri = Uri.fromFile(tempDemucsFile)
-                    sourceLabel = "Demucs + ${meta.displayName}"
-                }
-
+                // 1. Decodificar ÚNICAMENTE el fragmento elegido (respetando KEY_PCM_ENCODING 16-bit / float / 8-bit)
                 _uiState.update {
                     it.copy(
                         isProcessingFile = true,
                         processingStageLabel = "Decodificando fragmento (${formatSec(stateSnapshot.fileRangeStartSec)} – ${formatSec(stateSnapshot.fileRangeEndSec)})...",
-                        processingProgress = 0.15f,
-                        errorMessage = null
+                        processingProgress = 0.08f,
+                        errorMessage = null,
+                        statusMessage = null
                     )
                 }
 
-                val pcm22k = AudioFileTranscriber.decodeSegmentTo22kMono(
+                var pcm22k = AudioFileTranscriber.decodeSegmentTo22kMono(
                     context = appContext,
-                    uri = decodeUri,
+                    uri = sourceUri,
                     startSec = stateSnapshot.fileRangeStartSec,
                     endSec = stateSnapshot.fileRangeEndSec,
                     onProgress = { p ->
                         _uiState.update {
-                            it.copy(processingProgress = 0.15f + p * 0.40f)
+                            it.copy(processingProgress = 0.08f + p * (if (stateSnapshot.removeVocalsRequested) 0.22f else 0.38f))
                         }
                     }
                 )
 
+                // 2. Si "Quitar voces" está activo, enviamos SOLO el fragmento WAV elegido al servidor Demucs
+                if (stateSnapshot.removeVocalsRequested) {
+                    _uiState.update {
+                        it.copy(
+                            processingStageLabel = "Empaquetando fragmento WAV y enviando a servidor Demucs...",
+                            processingProgress = 0.34f
+                        )
+                    }
+                    val segFile = File(appContext.cacheDir, "demucs_fragment_${System.currentTimeMillis()}.wav")
+                    tempSegmentWav = segFile
+                    AudioFileTranscriber.writeMonoWavFile(
+                        pcmMono = pcm22k,
+                        sampleRate = BasicPitchPostProcessor.SAMPLE_RATE,
+                        outFile = segFile
+                    )
+
+                    val baseName = meta.displayName.substringBeforeLast('.').ifBlank { "fragmento" }
+                    tempDemucsStem = AudioFileTranscriber.separateVocalsViaDemucsServer(
+                        context = appContext,
+                        localFile = segFile,
+                        uploadFileName = "${baseName}_fragmento.wav",
+                        serverUrl = demucsUrl
+                    )
+
+                    _uiState.update {
+                        it.copy(
+                            processingStageLabel = "Decodificando stem devuelto por Demucs...",
+                            processingProgress = 0.48f
+                        )
+                    }
+                    pcm22k = AudioFileTranscriber.decodeSegmentTo22kMono(
+                        context = appContext,
+                        uri = Uri.fromFile(tempDemucsStem),
+                        startSec = 0f,
+                        endSec = (stateSnapshot.fileRangeEndSec - stateSnapshot.fileRangeStartSec).coerceAtLeast(1f) + 2f,
+                        onProgress = { p ->
+                            _uiState.update { it.copy(processingProgress = 0.48f + p * 0.10f) }
+                        }
+                    )
+                    sourceLabel = "Demucs (${engine.engineType.badgeLabel}): ${meta.displayName}"
+                }
+
                 _uiState.update {
                     it.copy(
-                        processingStageLabel = "Analizando notas polifónicas en 88 teclas...",
-                        processingProgress = 0.56f
+                        processingStageLabel = "Transcribiendo con ${engine.displayName}...",
+                        processingProgress = 0.58f
                     )
                 }
 
                 val notes = withContext(Dispatchers.Default) {
-                    transcriber.transcribeFullBuffer(
+                    engine.transcribeFullBuffer(
                         pcm22kMono = pcm22k,
                         settings = stateSnapshot.settings,
                         onProgress = { p ->
                             _uiState.update {
-                                it.copy(processingProgress = 0.56f + p * 0.44f)
+                                it.copy(processingProgress = 0.58f + p * 0.42f)
                             }
                         }
                     )
                 }
 
-                val durationSec = pcm22k.size.toFloat() / PolyphonicPianoTranscriber.TARGET_SAMPLE_RATE.toFloat()
+                val durationSec = pcm22k.size.toFloat() / BasicPitchPostProcessor.SAMPLE_RATE.toFloat()
                 val cleanTitle = meta.displayName.substringBeforeLast('.').ifBlank { "Transcripción de archivo" }
                 val newSession = TranscriptionSession(
                     title = cleanTitle,
@@ -377,9 +635,9 @@ class TranscriptionViewModel(
                         playheadSec = 0f,
                         session = newSession,
                         statusMessage = if (notes.isNotEmpty()) {
-                            "Transcripción completada: ${notes.size} notas detectadas en ${formatSec(durationSec)}."
+                            "Completado con ${engine.engineType.badgeLabel}: ${notes.size} notas en ${formatSec(durationSec)}."
                         } else {
-                            "No se detectaron notas de piano en este fragmento. Prueba subir la sensibilidad o elegir un tramo con piano más claro."
+                            "No se detectaron notas de piano en este fragmento. Prueba subir la sensibilidad o elegir un tramo más claro."
                         }
                     )
                 }
@@ -394,7 +652,8 @@ class TranscriptionViewModel(
                     )
                 }
             } finally {
-                runCatching { tempDemucsFile?.delete() }
+                runCatching { tempSegmentWav?.delete() }
+                runCatching { tempDemucsStem?.delete() }
             }
         }
     }
@@ -522,6 +781,7 @@ class TranscriptionViewModel(
                 selectedNoteId = null,
                 liveElapsedSec = 0f,
                 playheadSec = 0f,
+                droppedWindowsCount = 0,
                 session = state.session.copy(
                     notes = emptyList(),
                     totalDurationSec = 0f,
@@ -607,11 +867,16 @@ class TranscriptionViewModel(
 
     fun stopAllAudio() {
         recorder.stop()
+        liveSignalChannel?.close()
+        liveSignalChannel = null
+        liveWorkerJob?.cancel()
+        finalizeJob?.cancel()
         player.stop()
         fileJob?.cancel()
         _uiState.update {
             it.copy(
                 isListening = false,
+                isFinalizingLive = false,
                 isPlayingBack = false,
                 activeMidiNotes = emptySet(),
                 inputLevel = InputLevelMeter(status = InputLevelStatus.IDLE)
@@ -630,13 +895,18 @@ class TranscriptionViewModel(
         val total = sec.toInt().coerceAtLeast(0)
         val mins = total / 60
         val secs = total % 60
-        return String.format("%d:%02d", mins, secs)
+        return String.format(Locale.US, "%d:%02d", mins, secs)
     }
 
     override fun onCleared() {
         super.onCleared()
         recorder.stop()
+        liveSignalChannel?.close()
+        liveWorkerJob?.cancel()
+        finalizeJob?.cancel()
         player.stop()
         fileJob?.cancel()
+        basicPitchEngine.close()
+        dspFallbackEngine.close()
     }
 }
