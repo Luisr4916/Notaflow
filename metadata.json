@@ -1,0 +1,6 @@
+{
+  "name": "NotaFlow",
+  "description": "Aplicación interactiva de aprendizaje de piano con detección de notas en tiempo real por micrófono (YIN), teclado táctil sintetizado, modo espera a 60fps y sincronización en la nube.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

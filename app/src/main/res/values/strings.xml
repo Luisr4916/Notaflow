@@ -1,0 +1,106 @@
+<resources>
+    <string name="app_name">NotaFlow</string>
+    <string name="auth_tagline">Aprende piano de Dummy a Pro</string>
+    <string name="auth_subtitle">Detección real por micrófono (YIN), teclado táctil con sintetizador, ruta de 5 niveles y catálogo de 100 canciones.</string>
+    <string name="auth_sign_in_google">Continuar con Google</string>
+    <string name="auth_signing_in">Conectando...</string>
+    <string name="auth_feature_mic">Micrófono YIN en vivo</string>
+    <string name="auth_feature_wait">Modo Espera sin estrés</string>
+    <string name="auth_feature_cloud">Progreso y calibración</string>
+
+    <string name="top_listening_prefix">Escuchando:</string>
+    <string name="top_listening_idle">Escuchando: --</string>
+    <string name="top_touch_mode">Modo táctil</string>
+    <string name="top_accuracy_label">Precisión %1$d%%</string>
+    <string name="top_calibrate_cd">Calibrar micrófono</string>
+    <string name="top_lessons_cd">Seleccionar lección</string>
+    <string name="top_restart_cd">Reiniciar lección</string>
+    <string name="top_account_cd">Cuenta y sesión</string>
+    <string name="top_mic_toggle_cd">Alternar micrófono</string>
+
+    <string name="wait_mode_prompt">Toca %1$s (Dedo %2$d)</string>
+    <string name="wrong_note_feedback">Tocaste %1$s — busca %2$s</string>
+    <string name="mic_permission_banner">Activa el micrófono para detectar tu piano real o practica con las teclas táctiles.</string>
+    <string name="mic_permission_allow">Activar micrófono</string>
+    <string name="mic_permission_denied">Micrófono desactivado: puedes seguir tocando el teclado en pantalla.</string>
+
+    <string name="lessons_dialog_title">Plan de Aprendizaje (Niveles 1–5)</string>
+    <string name="lessons_category_exercise">Lección</string>
+    <string name="lessons_category_classic">Reto Clásico</string>
+    <string name="lessons_best_accuracy">Mejor: %1$d%%</string>
+    <string name="lessons_not_played">Pendiente</string>
+
+    <string name="calibration_dialog_title">Calibrar Micrófono y Audio</string>
+    <string name="calibration_rms_live">Nivel de entrada RMS</string>
+    <string name="calibration_noise_gate">Umbral Noise Gate: %1$.3f</string>
+    <string name="calibration_noise_gate_hint">Sube el umbral si el ruido ambiente activa notas falsas; bájalo si tu piano suena suave.</string>
+    <string name="calibration_stability_label">Estabilidad (ventanas consecutivas): %1$d</string>
+    <string name="calibration_synth_toggle">Sonido Grand Piano en teclado táctil</string>
+    <string name="calibration_mic_toggle">Detección en vivo por micrófono</string>
+    <string name="calibration_save">Guardar calibración</string>
+
+    <string name="completion_title">¡Lección completada!</string>
+    <string name="completion_accuracy_label">Precisión</string>
+    <string name="completion_streak_label">Mejor racha</string>
+    <string name="completion_xp_label">XP ganado</string>
+    <string name="completion_synced">Progreso guardado en la nube</string>
+    <string name="completion_repeat">Repetir</string>
+    <string name="completion_next">Siguiente lección</string>
+
+    <string name="account_dialog_title">Tu cuenta NotaFlow</string>
+    <string name="account_xp_total">%1$d XP totales</string>
+    <string name="account_sign_out">Cerrar sesión</string>
+    <string name="action_close">Cerrar</string>
+    <string name="octave_shift_down_cd">Bajar octava visible</string>
+    <string name="octave_shift_up_cd">Subir octava visible</string>
+
+    <string name="auth_continue_guest">Continuar como invitado</string>
+    <string name="guest_display_name">Invitado</string>
+    <string name="guest_mode_badge">Modo invitado</string>
+    <string name="guest_account_notice">Estás practicando como invitado. Inicia sesión con Google para guardar tu progreso y calibración en la nube.</string>
+    <string name="guest_sign_in_cta">Iniciar sesión con Google</string>
+    <string name="account_completed_count">%1$d completadas</string>
+    <string name="completion_guest_local">Progreso guardado en esta sesión (Invitado)</string>
+
+    <string name="top_practice_catalog">Práctica (100+)</string>
+    <string name="top_practice_catalog_cd">Abrir catálogo de canciones de práctica</string>
+    <string name="catalog_title">Práctica • 100+ Canciones</string>
+    <string name="catalog_search_hint">Buscar canción o artista (ej. Mägo de Oz, Chopin, Queen)...</string>
+    <string name="catalog_empty_search">No se encontraron canciones para esa búsqueda.</string>
+    <string name="catalog_results_count">%1$d canciones</string>
+    <string name="catalog_play_action">Practicar</string>
+
+    <string name="nav_tab_lessons">Ruta Pro</string>
+    <string name="nav_tab_practice">Práctica</string>
+    <string name="home_path_title">De Dummy a Pro</string>
+    <string name="home_path_subtitle">5 niveles paso a paso: desde postura y dedos hasta improvisación, rearmonización y directo.</string>
+    <string name="home_continue_cta">Tocar ahora</string>
+    <string name="back_to_home_cd">Volver al inicio</string>
+    <string name="home_landscape_hint">Al practicar se abre el piano en horizontal</string>
+    <string name="lesson_level_progress">%1$d / %2$d completadas</string>
+    <string name="lesson_full_badge">Completa</string>
+
+    <string name="preview_play_cd">Escuchar cómo suena la canción</string>
+    <string name="preview_stop_cd">Detener reproducción de vista previa</string>
+    <string name="preview_playing_label">Sonando</string>
+    <string name="preview_listen_label">Escuchar</string>
+
+    <string name="theme_toggle_to_dark_cd">Cambiar a modo oscuro</string>
+    <string name="theme_toggle_to_light_cd">Cambiar a modo claro</string>
+    <string name="theme_mode_label">Apariencia de la app</string>
+    <string name="theme_mode_dark">Modo oscuro</string>
+    <string name="theme_mode_light">Modo claro</string>
+
+    <string name="import_button_label">+ Partitura</string>
+    <string name="import_dialog_title">Añadir partitura estándar</string>
+    <string name="import_dialog_formats">Soporta MusicXML (.musicxml, .xml, .mxl), MEI (.mei), MIDI (.mid, .midi) y JSON musical.</string>
+    <string name="import_pick_file">Elegir archivo (.mid, .musicxml, .mei, .xml)</string>
+    <string name="import_paste_label">O pega el código de la partitura (MusicXML / MEI / JSON):</string>
+    <string name="import_paste_hint">Pega aquí tu código &lt;score-partwise&gt;, &lt;mei&gt; o JSON...</string>
+    <string name="import_parse_button">Analizar</string>
+    <string name="import_parsed_summary">Detectado %1$s • %2$d notas listas para tocar</string>
+    <string name="import_field_title">Título de la canción</string>
+    <string name="import_field_artist">Artista o compositor</string>
+    <string name="import_save_cta">Guardar en mi catálogo de Práctica</string>
+    <string name="delete_imported_cd">Eliminar partitura importada</string>
+</resources>

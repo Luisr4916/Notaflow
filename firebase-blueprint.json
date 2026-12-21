@@ -1,0 +1,130 @@
+{
+  "entities": {
+    "UserCalibrationProfile": {
+      "title": "UserCalibrationProfile",
+      "description": "Per-user microphone calibration settings, synth preferences, and accumulated XP/streak in NotaFlow.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Authenticated Firebase UID matching the document ID."
+        },
+        "displayName": {
+          "type": "string",
+          "description": "User display name (1..80 chars)."
+        },
+        "noiseGateRms": {
+          "type": "number",
+          "description": "Configured RMS noise gate threshold (0.004..0.25)."
+        },
+        "stabilityFrames": {
+          "type": "integer",
+          "description": "Consecutive YIN analysis windows required to trigger a note (2..5)."
+        },
+        "touchSynthEnabled": {
+          "type": "boolean",
+          "description": "Whether the on-screen touch keyboard plays synthesized piano audio."
+        },
+        "microphoneEnabled": {
+          "type": "boolean",
+          "description": "Whether live microphone AudioRecord pitch detection is enabled."
+        },
+        "totalXp": {
+          "type": "integer",
+          "description": "Accumulated practice XP (0..10000000)."
+        },
+        "bestStreak": {
+          "type": "integer",
+          "description": "Highest consecutive correct note streak achieved (0..100000)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Immutable creation timestamp written via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Last modification timestamp written via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": [
+        "userId",
+        "displayName",
+        "noiseGateRms",
+        "stabilityFrames",
+        "touchSynthEnabled",
+        "microphoneEnabled",
+        "totalXp",
+        "bestStreak",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "LessonProgressRecord": {
+      "title": "LessonProgressRecord",
+      "description": "Per-user completion stars, best accuracy, and streak for a specific piano lesson.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase UID."
+        },
+        "lessonId": {
+          "type": "string",
+          "description": "Lesson identifier matching the document ID."
+        },
+        "bestAccuracy": {
+          "type": "integer",
+          "description": "Highest accuracy percentage recorded (0..100)."
+        },
+        "stars": {
+          "type": "integer",
+          "description": "Highest star rating earned (0..3)."
+        },
+        "completions": {
+          "type": "integer",
+          "description": "Total number of times this lesson was completed (1..100000)."
+        },
+        "bestStreak": {
+          "type": "integer",
+          "description": "Best streak during this lesson (0..10000)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Immutable first completion timestamp via FieldValue.serverTimestamp()."
+        },
+        "lastPlayedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Most recent completion timestamp via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": [
+        "userId",
+        "lessonId",
+        "bestAccuracy",
+        "stars",
+        "completions",
+        "bestStreak",
+        "createdAt",
+        "lastPlayedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": {
+        "$ref": "#/entities/UserCalibrationProfile"
+      },
+      "description": "Private user calibration settings and global NotaFlow progress."
+    },
+    "/users/{userId}/lessonProgress/{lessonId}": {
+      "schema": {
+        "$ref": "#/entities/LessonProgressRecord"
+      },
+      "description": "Per-lesson best accuracy, stars, and completion counts isolated per user."
+    }
+  }
+}

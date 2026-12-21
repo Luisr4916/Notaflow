@@ -1,0 +1,125 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net: default deny everything
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidUserProfile(data) {
+      return data.userId is string && data.userId == request.auth.uid && data.userId.size() <= 128 &&
+             data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80 &&
+             data.noiseGateRms is number && data.noiseGateRms >= 0.004 && data.noiseGateRms <= 0.25 &&
+             data.stabilityFrames is int && data.stabilityFrames >= 2 && data.stabilityFrames <= 5 &&
+             data.touchSynthEnabled is bool &&
+             data.microphoneEnabled is bool &&
+             data.totalXp is int && data.totalXp >= 0 && data.totalXp <= 10000000 &&
+             data.bestStreak is int && data.bestStreak >= 0 && data.bestStreak <= 100000 &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidLessonProgress(data, lessonId) {
+      return data.userId is string && data.userId == request.auth.uid && data.userId.size() <= 128 &&
+             data.lessonId is string && data.lessonId == lessonId && isValidId(data.lessonId) &&
+             data.bestAccuracy is int && data.bestAccuracy >= 0 && data.bestAccuracy <= 100 &&
+             data.stars is int && data.stars >= 0 && data.stars <= 3 &&
+             data.completions is int && data.completions >= 1 && data.completions <= 100000 &&
+             data.bestStreak is int && data.bestStreak >= 0 && data.bestStreak <= 10000 &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.lastPlayedAt is timestamp && data.lastPlayedAt <= request.time;
+    }
+
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && isOwner(userId);
+
+      allow create: if isSignedIn() &&
+                       isValidId(userId) &&
+                       isOwner(userId) &&
+                       incoming().keys().hasAll([
+                         'userId', 'displayName', 'noiseGateRms', 'stabilityFrames',
+                         'touchSynthEnabled', 'microphoneEnabled', 'totalXp', 'bestStreak',
+                         'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'userId', 'displayName', 'noiseGateRms', 'stabilityFrames',
+                         'touchSynthEnabled', 'microphoneEnabled', 'totalXp', 'bestStreak',
+                         'createdAt', 'updatedAt'
+                       ]) &&
+                       isValidUserProfile(incoming());
+
+      allow update: if isSignedIn() &&
+                       isValidId(userId) &&
+                       isOwner(userId) &&
+                       isValidUserProfile(incoming()) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt && (
+                         // Action 1: Update microphone/audio calibration settings
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'noiseGateRms', 'stabilityFrames', 'touchSynthEnabled',
+                           'microphoneEnabled', 'updatedAt'
+                         ]) ||
+                         // Action 2: Update XP and streak after lesson completion
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'displayName', 'totalXp', 'bestStreak', 'updatedAt'
+                         ])
+                       );
+
+      allow delete: if isSignedIn() && isValidId(userId) && isOwner(userId);
+
+      match /lessonProgress/{lessonId} {
+        allow get: if isSignedIn() && isValidId(userId) && isValidId(lessonId) && isOwner(userId);
+        allow list: if isSignedIn() && isValidId(userId) && isOwner(userId);
+
+        allow create: if isSignedIn() &&
+                         isValidId(userId) &&
+                         isValidId(lessonId) &&
+                         isOwner(userId) &&
+                         incoming().keys().hasAll([
+                           'userId', 'lessonId', 'bestAccuracy', 'stars',
+                           'completions', 'bestStreak', 'createdAt', 'lastPlayedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'userId', 'lessonId', 'bestAccuracy', 'stars',
+                           'completions', 'bestStreak', 'createdAt', 'lastPlayedAt'
+                         ]) &&
+                         isValidLessonProgress(incoming(), lessonId);
+
+        allow update: if isSignedIn() &&
+                         isValidId(userId) &&
+                         isValidId(lessonId) &&
+                         isOwner(userId) &&
+                         isValidLessonProgress(incoming(), lessonId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().lessonId == existing().lessonId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'bestAccuracy', 'stars', 'completions', 'bestStreak', 'lastPlayedAt'
+                         ]);
+
+        allow delete: if isSignedIn() && isValidId(userId) && isValidId(lessonId) && isOwner(userId);
+      }
+    }
+  }
+}
